@@ -1,5 +1,6 @@
 import { recoverCandleHistory, createCandleHistoryStore } from './candle-history.js';
-import { createSessionRepair, isSessionRejection } from './session-guard.js';
+import { createSessionRepair, isSessionRejection, brokerCodeOf } from './session-guard.js';
+import { createSessionStatus, tokenExpired, isTotpFailure, msUntilNextTotpStep, sessionAlert } from './broker-session.js';
 import identity from "./instrument-identity.cjs";
 import {requireService} from './service-auth.js';
 import {createDirectory,matchesDirectory,partitionDirectory,repairPair} from './cash-directory.js';
@@ -37,6 +38,8 @@ const prices = {};       // { "RELIANCE": { ltp, open, high, low, close, volume,
 let aoToken = null;
 let aoFeedToken = null;
 let wsConn = null;
+let wsFeedToken = null; // feed token the open socket was made with
+const sessionStatus = createSessionStatus();
 let wsHeartbeatTimer = null;
 let wsReconnectTimer = null;
 let subscribedTokens = new Set();
@@ -76,39 +79,60 @@ async function generateTOTP(secret) {
 // ─── Angel One Login ─────────────────────────────────────────────────────────
 async function loginAngelOne() {
   if (loginInProgress) return false;
+  sessionStatus.loginAttempt();
   if (!AO_API_KEY || !AO_CLIENT_ID || !AO_PASSWORD) {
     console.log("Angel One credentials not configured");
+    sessionStatus.loginFailed("credentials not configured");
     return false;
   }
   loginInProgress = true;
   try {
-    const totp = AO_TOTP_KEY ? await generateTOTP(AO_TOTP_KEY) : "";
-    const res = await fetch("https://apiconnect.angelone.in/rest/auth/angelbroking/user/v1/loginByPassword", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "X-UserType": "USER",
-        "X-SourceID": "WEB",
-        "X-ClientLocalIP": "127.0.0.1",
-        "X-ClientPublicIP": "127.0.0.1",
-        "X-MACAddress": "00:00:00:00:00:00",
-        "X-PrivateKey": AO_API_KEY,
-      },
-      body: JSON.stringify({ clientcode: AO_CLIENT_ID, password: AO_PASSWORD, totp }),
-    });
-    const data = await res.json();
-    if (data.status && data.data?.jwtToken) {
-      aoToken = data.data.jwtToken;
-      aoFeedToken = data.data.feedToken;
-      lastLoginAt = Date.now();
-      console.log(`Angel One login OK at ${new Date().toISOString()}`);
-      return true;
+    // A TOTP rejected at a 30-second boundary is retried once with the next step's code.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let data;
+      try {
+        const totp = AO_TOTP_KEY ? await generateTOTP(AO_TOTP_KEY) : "";
+        const res = await fetch("https://apiconnect.angelone.in/rest/auth/angelbroking/user/v1/loginByPassword", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-UserType": "USER",
+            "X-SourceID": "WEB",
+            "X-ClientLocalIP": "127.0.0.1",
+            "X-ClientPublicIP": "127.0.0.1",
+            "X-MACAddress": "00:00:00:00:00:00",
+            "X-PrivateKey": AO_API_KEY,
+          },
+          body: JSON.stringify({ clientcode: AO_CLIENT_ID, password: AO_PASSWORD, totp }),
+          signal: AbortSignal.timeout(15000),
+        });
+        data = await res.json().catch(() => ({ message: `login HTTP ${res.status}` }));
+      } catch (err) {
+        // Network trouble: one more try a few seconds later.
+        console.error("Login error:", err.message);
+        if (attempt === 0) { await new Promise(r => setTimeout(r, 5000)); continue; }
+        sessionStatus.loginFailed(`network: ${err.message}`);
+        return false;
+      }
+      if (data?.status && data.data?.jwtToken) {
+        aoToken = data.data.jwtToken;
+        aoFeedToken = data.data.feedToken;
+        lastLoginAt = Date.now();
+        sessionStatus.loginOk();
+        console.log(`Angel One login OK at ${new Date().toISOString()}`);
+        return true;
+      }
+      const code = brokerCodeOf(data);
+      console.warn(`Angel One login failed${code ? ` (${code})` : ""}:`, data?.message);
+      if (attempt === 0 && AO_TOTP_KEY && isTotpFailure(data?.message, code)) {
+        await new Promise(r => setTimeout(r, msUntilNextTotpStep()));
+        continue;
+      }
+      sessionStatus.loginFailed(`${code ? code + " " : ""}${data?.message || "login refused"}`);
+      return false;
     }
-    console.warn("Angel One login failed:", data.message);
-    return false;
-  } catch (err) {
-    console.error("Login error:", err.message);
+    sessionStatus.loginFailed("TOTP rejected twice");
     return false;
   } finally {
     loginInProgress = false;
@@ -121,9 +145,13 @@ function connectWebSocket() {
   if (wsConn && (wsConn.readyState === WebSocket.OPEN || wsConn.readyState === WebSocket.CONNECTING)) return;
 
   const wsUrl = `wss://smartapisocket.angelone.in/smart-stream?clientCode=${AO_CLIENT_ID}&feedToken=${aoFeedToken}&apiKey=${AO_API_KEY}`;
-  wsConn = new WebSocket(wsUrl);
+  const socket = new WebSocket(wsUrl);
+  wsConn = socket;
+  wsFeedToken = aoFeedToken;
 
-  wsConn.on("open", () => {
+  // Events from a socket that has been replaced (after a re-login) must not touch the new one.
+  socket.on("open", () => {
+    if (wsConn !== socket) return;
     console.log("Angel One WebSocket connected");
     wsFailureCount = 0;
     lastWsOpenAt = Date.now();
@@ -140,7 +168,8 @@ function connectWebSocket() {
     resubscribeOptions();
   });
 
-  wsConn.on("message", (data) => {
+  socket.on("message", (data) => {
+    if (wsConn !== socket) return;
     try {
       // Angel One sends binary for live ticks
       if (Buffer.isBuffer(data)) {
@@ -153,7 +182,8 @@ function connectWebSocket() {
     } catch (_) {}
   });
 
-  wsConn.on("close", (code) => {
+  socket.on("close", (code) => {
+    if (wsConn !== socket) return;
     clearInterval(wsHeartbeatTimer);
     wsHeartbeatTimer = null;
     wsConn = null;
@@ -164,17 +194,14 @@ function connectWebSocket() {
       wsReconnectTimer = null;
       // Repeated closes usually mean the JWT/feed token is no longer valid.
       // Force a fresh login instead of reconnecting forever with stale tokens.
-      if (wsFailureCount >= 3) {
-        aoToken = null;
-        aoFeedToken = null;
-        await ensureLoggedIn(true);
-      } else {
-        connectWebSocket();
-      }
+      // Repeated closes usually mean the feed token is no longer valid: re-login through
+      // the shared, backed-off repair, then reconnect with whatever token is current.
+      if (wsFailureCount >= 3) await repairBrokerSession(`websocket closed ${wsFailureCount} times`);
+      connectWebSocket();
     }, Math.min(30000, 3000 * wsFailureCount));
   });
 
-  wsConn.on("error", (err) => {
+  socket.on("error", (err) => {
     console.warn("WebSocket error:", err.message);
   });
 }
@@ -271,7 +298,11 @@ function quoteHeaders() {
 
 // One shared repair for every REST caller: a rejected token forces one fresh login,
 // at most once a minute, however many requests fail together.
-const repairBrokerSession = createSessionRepair({ relogin: () => ensureLoggedIn(true), log: message => console.warn(message) });
+const repairSession = createSessionRepair({ relogin: () => ensureLoggedIn(true), log: message => console.warn(message), nextAllowedAt: () => sessionStatus.nextLoginAllowedAt() });
+function repairBrokerSession(reason) {
+  sessionStatus.rejected(reason);
+  return repairSession(reason).then(ok => { if (ok) sessionStatus.repaired(); return ok; });
+}
 async function readAngel(response) {
   const text = await response.text().catch(() => '');
   let json = null; try { json = JSON.parse(text); } catch (_) {}
@@ -478,39 +509,54 @@ async function loadOptionMeta() {
 
 // ─── Auto-login and keep-alive ────────────────────────────────────────────────
 let ensureLoginPromise = null;
+// Resolves true when a usable session is held afterwards. Every caller waits for the same
+// login, including requests arriving during startup.
 function ensureLoggedIn(force = false) {
-  // Every caller waits for the same login, including requests arriving during
-  // startup. Returning early here used to report missing history credentials.
   if (ensureLoginPromise) return ensureLoginPromise;
-  const tokenAge = Date.now() - lastLoginAt;
-  if (!force && aoToken && tokenAge <= 23 * 60 * 60 * 1000) return Promise.resolve();
+  if (!force && !tokenExpired({ hasToken: !!aoToken, lastLoginAt, now: Date.now() })) return Promise.resolve(true);
+  // After failed logins, wait out the back-off instead of hammering Angel's login.
+  if (Date.now() < sessionStatus.nextLoginAllowedAt()) return Promise.resolve(false);
   ensureLoginPromise = (async () => {
     const ok = await loginAngelOne();
     if (ok) {
+      // A socket opened with the previous feed token is replaced, not left to die later.
+      if (wsConn && wsFeedToken !== aoFeedToken) {
+        const old = wsConn; wsConn = null; clearInterval(wsHeartbeatTimer); wsHeartbeatTimer = null;
+        try { old.terminate(); } catch (_) {}
+      }
       connectWebSocket();
       const tracked = [...symbolToToken.entries()].map(([symbol, value]) => ({ symbol, ...value }));
       if (tracked.length) primeSnapshots(tracked).catch(() => {});
     }
+    return ok;
   })().finally(() => { ensureLoginPromise = null; });
   return ensureLoginPromise;
 }
 
-// Login on startup, re-login every 23 hours
+// Login on startup. The check runs every minute: it costs nothing while the token is
+// valid, and replaces it within about two minutes of Angel's midnight (IST) expiry.
 ensureLoggedIn();
-setInterval(ensureLoggedIn, 30 * 60 * 1000); // check every 30 min
+setInterval(() => ensureLoggedIn(), 60 * 1000);
 
 // The age check above cannot see a token Angel has already revoked. Ask Angel
 // directly every 10 minutes with a cheap profile call and repair a rejected session,
 // so quotes and charts recover even when nobody opens a chart.
 async function probeBrokerSession() {
   if (!aoToken || ensureLoginPromise) return;
+  // Every 10 minutes while healthy, every 2 minutes while the session is in doubt.
+  const due = sessionStatus.healthy() ? 10 * 60 * 1000 : 2 * 60 * 1000;
+  if (Date.now() - sessionStatus.raw.lastProbeAt < due) return;
+  sessionStatus.probeTried();
   try {
     const response = await fetch("https://apiconnect.angelone.in/rest/secure/angelbroking/user/v1/getProfile", { headers: quoteHeaders(), signal: AbortSignal.timeout(10000) });
     const answer = await readAngel(response);
-    if (isSessionRejection(answer)) await repairBrokerSession(`profile probe HTTP ${answer.status}`);
+    if (isSessionRejection(answer)) {
+      sessionStatus.probe(false);
+      await repairBrokerSession(`profile probe ${brokerCodeOf(answer.json) || "HTTP " + answer.status}`);
+    } else if (answer.ok && answer.json?.status === true) sessionStatus.probe(true);
   } catch (_) { /* network trouble is not a session failure */ }
 }
-setInterval(probeBrokerSession, 10 * 60 * 1000);
+setInterval(probeBrokerSession, 60 * 1000);
 
 function isNseMarketOpen(now = new Date()) {return marketCalendar.isMarketOpen("NSE",now);}
 function isOptionsMarketOpen(now = new Date()) {return marketCalendar.isMarketOpen("NFO",now);}
@@ -523,11 +569,12 @@ setInterval(async () => {
   const tickAge = lastTickAt ? Date.now() - lastTickAt : Infinity;
   if (wsConn?.readyState === WebSocket.OPEN && tickAge <= 120000) return;
   console.warn(`Feed watchdog recovery (tick age ${Math.round(tickAge / 1000)}s)`);
-  try { wsConn?.terminate(); } catch (_) {}
-  wsConn = null;
-  aoToken = null;
-  aoFeedToken = null;
-  await ensureLoggedIn(true);
+  const old = wsConn; wsConn = null; clearInterval(wsHeartbeatTimer); wsHeartbeatTimer = null;
+  try { old?.terminate(); } catch (_) {}
+  // A silent feed may be a dead session or just a dead socket. Re-login through the shared
+  // repair (at most once a minute, backed off after failures) and reconnect either way.
+  await repairBrokerSession(`feed silent ${Math.round(tickAge / 1000)}s`);
+  connectWebSocket();
 }, 30000);
 
 // Quotes that stopped updating (a frozen socket token, or a pre-open replay) are re-read from the REST snapshot once a minute,
@@ -558,6 +605,8 @@ app.get("/health", (req, res) => {
     connected: wsConn?.readyState === WebSocket.OPEN,
     feedHealthy: wsConn?.readyState === WebSocket.OPEN && (!marketOpen || (lastTickAgeMs !== null && lastTickAgeMs <= 120000)),
     loggedIn: !!aoToken,
+    sessionHealthy: !!aoToken && sessionStatus.healthy(),
+    session: sessionStatus.snapshot(),
     trackedSymbols: symbolToToken.size,
     subscriptionPersistence: {status:subscriptionPersistenceStatus,pending:subscriptionPersistence.pending(),rejectedMappings:subscriptionRestoreRejected.size},
     trackedTokens: tokenToSymbol.size,
@@ -908,6 +957,18 @@ async function runHealthMonitor() {
   } catch (error) { console.warn("Health monitor check failed:", error.message); }
 }
 const healthMonitorTimer = setInterval(runHealthMonitor, 5 * 60 * 1000);
+
+// Broker session alert: one Telegram message once the Angel session has been down for five
+// minutes (reminder every six hours), and one when it is back.
+let sessionAlertState = {};
+const sessionAlertTimer = setInterval(async () => {
+  const out = sessionAlert(sessionAlertState, sessionStatus, Date.now());
+  sessionAlertState = out.state;
+  if (!out.message) return;
+  console.warn("Session alert:", out.message);
+  if (TELEGRAM_TOKEN && telegramChatId) await sendTelegram(fetch, TELEGRAM_TOKEN, telegramChatId, out.message).catch(error => console.warn("Session alert not sent:", error.message));
+}, 60 * 1000);
+sessionAlertTimer.unref?.();
 healthMonitorTimer.unref?.();
 
 async function refreshTradingCalendar(){try{const r=await fetch(`${SITE_URL}/api/indices?route=calendar`,{signal:AbortSignal.timeout(15000)});if(r.ok)marketCalendar.applyCalendar(await r.json());}catch{}}
