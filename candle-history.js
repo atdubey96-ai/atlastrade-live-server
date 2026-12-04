@@ -1,3 +1,5 @@
+import { brokerCodeOf, isSessionRejection } from './session-guard.js';
+
 // Validate the broker envelope before treating a request as successful. A 200
 // response containing HTML, an error object or null data is not candle history.
 export async function recoverCandleHistory(body, request, parse, now = Date.now(), recoverSession) {
@@ -9,17 +11,18 @@ export async function recoverCandleHistory(body, request, parse, now = Date.now(
       current.fromdate = day + ' 00:00';
     }
     try {
-      const { ok, status, json } = await request(current, attempt);
+      const { ok, status, json, text } = await request(current, attempt);
       if (!ok || json?.status !== true || !Array.isArray(json.data)) {
-        const brokerCode = String(json?.errorcode || json?.errorCode || '').toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 24);
+        const brokerCode = brokerCodeOf(json);
         const error = new Error((status === 401 || status === 403 ? 'Broker history access is temporarily unavailable' : 'The broker returned an invalid history response') + (brokerCode ? ' (' + brokerCode + ')' : ''));
         error.brokerCode = brokerCode;
         error.status = status;
         // A websocket may remain connected after its REST token expires. Repair
-        // only explicit authentication failures, at most once per chart request.
-        if (!sessionRecovered && recoverSession && (status === 401 || ['AG8001', 'AG8002', 'AB1010', 'AB8050'].includes(brokerCode))) {
+        // authentication failures (including Angel's bare 403 for a dead token,
+        // but not its rate-limit 403) at most once per chart request.
+        if (!sessionRecovered && recoverSession && isSessionRejection({ status, json, text })) {
           sessionRecovered = true;
-          await recoverSession();
+          await recoverSession('history ' + (brokerCode || status));
         }
         throw error;
       }
