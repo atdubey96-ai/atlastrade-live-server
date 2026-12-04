@@ -26,14 +26,16 @@ export function isSessionRejection({ status, json, text } = {}) {
 
 // relogin: () => Promise. Calls share one in-flight repair and are refused for
 // minGapMs after the previous one started, whatever its result.
-export function createSessionRepair({ relogin, minGapMs = 60000, now = Date.now, log = () => {} } = {}) {
+// nextAllowedAt: () => ms; lets repeated login failures back off (see broker-session.js).
+// relogin may resolve false to report a failed login.
+export function createSessionRepair({ relogin, minGapMs = 60000, now = Date.now, log = () => {}, nextAllowedAt = () => 0 } = {}) {
   let running = null, lastAt = -Infinity;
   return function repair(reason = 'rejected') {
     if (running) return running;
-    if (now() - lastAt < minGapMs) return Promise.resolve(false);
+    if (now() - lastAt < minGapMs || now() < nextAllowedAt()) return Promise.resolve(false);
     lastAt = now();
     log(`Angel session rejected (${reason}); logging in again`);
-    running = Promise.resolve().then(relogin).then(() => true, () => false).finally(() => { running = null; });
+    running = Promise.resolve().then(relogin).then(ok => ok !== false, () => false).finally(() => { running = null; });
     return running;
   };
 }

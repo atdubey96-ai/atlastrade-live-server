@@ -42,3 +42,10 @@ test('a rate-limited 403 is retried without a re-login', async () => {
     x => x, Date.now(), async () => repairs++);
   assert.equal(repairs, 0); assert.equal(out[0].close, 4);
 });
+test('a login that resolves false counts as a failed repair, and the back-off can refuse a repair', async () => {
+  let at = 0, allowedAt = 0, logins = 0;
+  const repair = createSessionRepair({ relogin: async () => { logins++; return false; }, now: () => at, nextAllowedAt: () => allowedAt });
+  assert.equal(await repair(), false); assert.equal(logins, 1);
+  at = 120000; allowedAt = 300000; assert.equal(await repair(), false); assert.equal(logins, 1, 'refused during back-off');
+  at = 300001; await repair(); assert.equal(logins, 2);
+});
