@@ -1,4 +1,5 @@
 import { recoverCandleHistory, createCandleHistoryStore } from './candle-history.js';
+import { createSessionRepair, isSessionRejection } from './session-guard.js';
 import identity from "./instrument-identity.cjs";
 import {requireService} from './service-auth.js';
 import {createDirectory,matchesDirectory,partitionDirectory,repairPair} from './cash-directory.js';
@@ -268,6 +269,15 @@ function quoteHeaders() {
   };
 }
 
+// One shared repair for every REST caller: a rejected token forces one fresh login,
+// at most once a minute, however many requests fail together.
+const repairBrokerSession = createSessionRepair({ relogin: () => ensureLoggedIn(true), log: message => console.warn(message) });
+async function readAngel(response) {
+  const text = await response.text().catch(() => '');
+  let json = null; try { json = JSON.parse(text); } catch (_) {}
+  return { ok: response.ok, status: response.status, json, text };
+}
+
 function angelTimestamp(value) {
   return exchangeTimeMs(angelFeedTimeMs(value));
 }
@@ -300,11 +310,18 @@ async function primeSnapshots(pairs = []) {
             console.warn(`Angel snapshot ${exchange} request failed:`, error.message);
             return null;
           });
-          if (!response?.ok) {
-            console.warn(`Angel snapshot ${exchange} HTTP ${response?.status || "network"}`);
+          if (!response) continue;
+          const answer = await readAngel(response);
+          if (isSessionRejection(answer)) {
+            console.warn(`Angel snapshot ${exchange} rejected the session (HTTP ${answer.status})`);
+            repairBrokerSession(`snapshot HTTP ${answer.status}`);
             continue;
           }
-          const payload = await response.json();
+          if (!answer.ok) {
+            console.warn(`Angel snapshot ${exchange} HTTP ${answer.status}`);
+            continue;
+          }
+          const payload = answer.json;
           const rows = Array.isArray(payload?.data?.fetched) ? payload.data.fetched : [];
           for (const row of rows) {
             const token = String(row.symbolToken || row.symboltoken || "");
@@ -421,8 +438,11 @@ async function primeOptionTokens(list) {
         method: "POST", headers: quoteHeaders(),
         body: JSON.stringify({ mode: "FULL", exchangeTokens: { [exchange]: tokens.slice(offset, offset + 50) } }),
       }).catch(error => { optionStats.lastError = error.message; return null; });
-      if (!response?.ok) { optionStats.lastError = `snapshot ${exchange} HTTP ${response?.status || "network"}`; continue; }
-      const payload = await response.json().catch(() => ({}));
+      if (!response) continue;
+      const answer = await readAngel(response);
+      if (isSessionRejection(answer)) { optionStats.lastError = `snapshot ${exchange} session rejected`; repairBrokerSession(`option snapshot HTTP ${answer.status}`); continue; }
+      if (!answer.ok) { optionStats.lastError = `snapshot ${exchange} HTTP ${answer.status}`; continue; }
+      const payload = answer.json || {};
       for (const row of Array.isArray(payload?.data?.fetched) ? payload.data.fetched : []) {
         const tick = parseRestQuote(row, EXCHANGE_TYPE[exchange]);
         if (tick && storeTick(optionBook, tick)) stored += 1;
@@ -478,6 +498,19 @@ function ensureLoggedIn(force = false) {
 // Login on startup, re-login every 23 hours
 ensureLoggedIn();
 setInterval(ensureLoggedIn, 30 * 60 * 1000); // check every 30 min
+
+// The age check above cannot see a token Angel has already revoked. Ask Angel
+// directly every 10 minutes with a cheap profile call and repair a rejected session,
+// so quotes and charts recover even when nobody opens a chart.
+async function probeBrokerSession() {
+  if (!aoToken || ensureLoginPromise) return;
+  try {
+    const response = await fetch("https://apiconnect.angelone.in/rest/secure/angelbroking/user/v1/getProfile", { headers: quoteHeaders(), signal: AbortSignal.timeout(10000) });
+    const answer = await readAngel(response);
+    if (isSessionRejection(answer)) await repairBrokerSession(`profile probe HTTP ${answer.status}`);
+  } catch (_) { /* network trouble is not a session failure */ }
+}
+setInterval(probeBrokerSession, 10 * 60 * 1000);
 
 function isNseMarketOpen(now = new Date()) {return marketCalendar.isMarketOpen("NSE",now);}
 function isOptionsMarketOpen(now = new Date()) {return marketCalendar.isMarketOpen("NFO",now);}
@@ -664,14 +697,6 @@ async function angelRestGate(gap = 450) {
 
 // Candle history for one option contract (any expiry), through the same Angel session as the quotes.
 const optionCandleHistory = createCandleHistoryStore();
-let optionHistorySessionRepair = null, optionHistorySessionRepairAt = 0;
-async function repairOptionHistorySession() {
-  if (optionHistorySessionRepair) return optionHistorySessionRepair;
-  if (Date.now() - optionHistorySessionRepairAt < 60000) return;
-  optionHistorySessionRepairAt = Date.now();
-  optionHistorySessionRepair = ensureLoggedIn(true).finally(() => { optionHistorySessionRepair = null; });
-  return optionHistorySessionRepair;
-}
 app.get("/options/candles", async (req, res) => {
   res.set("Cache-Control", "no-store, max-age=0");
   const token = String(req.query.token || "");
@@ -693,9 +718,8 @@ app.get("/options/candles", async (req, res) => {
       const response = await fetch("https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData", {
         method: "POST", headers: quoteHeaders(), body: JSON.stringify(requestBody), signal: AbortSignal.timeout(12000),
       });
-      const json = await response.json().catch(() => null);
-      return {ok: response.ok, status: response.status, json};
-    }, parseCandles, Date.now(), repairOptionHistorySession);
+      return readAngel(response);
+    }, parseCandles, Date.now(), repairBrokerSession);
     return { token, interval, count: candles.length, candles };
     });
     res.json(payload);
@@ -723,8 +747,8 @@ app.get("/equities/candles", requireService, async (req, res) => {
       const candles=await recoverCandleHistory(body,async requestBody=>{
         await angelRestGate();
         const response=await fetch('https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData',{method:'POST',headers:quoteHeaders(),body:JSON.stringify(requestBody),signal:AbortSignal.timeout(6000)});
-        return {ok:response.ok,status:response.status,json:await response.json().catch(()=>null)};
-      },parseCandles,Date.now(),repairOptionHistorySession);
+        return readAngel(response);
+      },parseCandles,Date.now(),repairBrokerSession);
       return {symbol,exchange,interval,source:'angel-cash-history',count:candles.length,candles};
     });
     return res.json(payload);
